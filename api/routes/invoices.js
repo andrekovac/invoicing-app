@@ -838,7 +838,7 @@ router.get('/:id/mail', function (req, res) {
   });
 });
 
-// reminder by hand (the job sends only the first one)
+// reminder by hand (the first step; the job sends the second one 14 days later)
 router.post('/:id/remind', function (req, res, next) {
   var own = ownInvoice(req, res);
   if (!own) return;

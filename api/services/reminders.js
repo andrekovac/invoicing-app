@@ -1,5 +1,6 @@
-// payment reminders for overdue invoices. one reminder per invoice for now,
-// the job (jobs/overdue.js) sends them, staff can send one by hand too
+// payment reminders for overdue invoices. two steps per invoice: a reminder, then
+// a payment reminder with fee 14 days later. the job (jobs/overdue.js) sends them,
+// staff can send the first one by hand too
 const db = require('../db');
 const money = require('../lib/money');
 const pricing = require('../lib/pricing');
@@ -31,16 +32,36 @@ function lastReminder(invoiceId) {
   return db.open().prepare("SELECT * FROM outbox WHERE invoice_id = ? AND template = 'reminder' ORDER BY id DESC LIMIT 1").get(invoiceId);
 }
 
+// the next automatic step for an invoice, or null when nothing is due:
+// 'reminder' first, 'payment_reminder' (with fee) 14 days after the first one
+function nextStep(inv) {
+  const second = db.open().prepare("SELECT 1 FROM outbox WHERE invoice_id = ? AND template = 'payment_reminder' LIMIT 1").get(inv.id);
+  if (second) return null;
+  const first = lastReminder(inv.id);
+  if (!first) return 'reminder';
+  const due = db.open().prepare("SELECT created_at <= datetime('now', '-14 days') AS due FROM outbox WHERE id = ?").get(first.id);
+  return due && due.due ? 'payment_reminder' : null;
+}
+
 function sendReminder(inv) {
+  return queueMail(inv, 'reminder');
+}
+
+function sendPaymentReminder(inv) {
+  return queueMail(inv, 'payment_reminder');
+}
+
+function queueMail(inv, template) {
   if (!inv.customer_email) throw Object.assign(new Error('Kunde hat keine E-Mail-Adresse'), { status: 400 });
   const account = db.open().prepare('SELECT name FROM accounts WHERE id = ?').get(inv.account_id) || {};
   const open = payments.openAmount(inv);
-  const fee = FEE_NET ? money.round2(pricing.gross(FEE_NET, 19)) : 0;
+  // the fee only goes on the second step
+  const fee = template === 'payment_reminder' && FEE_NET ? money.round2(pricing.gross(FEE_NET, 19)) : 0;
   const link = links.create(inv, 14);
   return mailer.queue({
     account_id: inv.account_id,
     invoice_id: inv.id,
-    template: 'reminder',
+    template: template,
     to: inv.customer_email,
     vars: {
       greeting: mailer.greeting({ contact_name: inv.customer_contact }),
@@ -55,16 +76,18 @@ function sendReminder(inv) {
   });
 }
 
-// for the job: every overdue invoice that got no reminder yet
+// for the job: send each overdue invoice its next step, if one is due
 function run(accountId) {
   const sent = [];
   overdueInvoices(accountId).forEach(inv => {
-    if (lastReminder(inv.id)) return;
     if (!inv.customer_email) return;
-    sendReminder(inv);
-    sent.push({ invoice_id: inv.id, number: inv.number, email: inv.customer_email });
+    const step = nextStep(inv);
+    if (!step) return;
+    if (step === 'reminder') sendReminder(inv);
+    else sendPaymentReminder(inv);
+    sent.push({ invoice_id: inv.id, number: inv.number, email: inv.customer_email, template: step });
   });
   return sent;
 }
 
-module.exports = { overdueInvoices, lastReminder, sendReminder, run, FEE_NET };
+module.exports = { overdueInvoices, lastReminder, sendReminder, sendPaymentReminder, run, FEE_NET };
